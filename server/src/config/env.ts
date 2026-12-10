@@ -2,7 +2,9 @@ import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const currentDir = import.meta.url
+  ? path.dirname(fileURLToPath(import.meta.url))
+  : path.resolve(process.cwd(), 'server/dist/config');
 // Load server/.env regardless of whether process is started from root or server/
 dotenv.config({ path: path.resolve(currentDir, '../../.env') });
 dotenv.config();

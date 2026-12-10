@@ -15,7 +15,9 @@ import recoveryRouter from './routes/recovery.js';
 
 export function createApp() {
   const app = express();
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const currentDir = import.meta.url
+    ? path.dirname(fileURLToPath(import.meta.url))
+    : path.resolve(process.cwd(), 'server/dist');
   const clientDistDir = path.resolve(currentDir, '../../client/dist');
   const clientIndexPath = path.join(clientDistDir, 'index.html');
 
@@ -70,7 +72,7 @@ export function createApp() {
 
 const app = createApp();
 
-if (process.env.NODE_ENV !== 'test') {
+if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
   app.listen(env.port, () => {
     console.log(`FindIt AI API listening on http://localhost:${env.port}`);
   });
