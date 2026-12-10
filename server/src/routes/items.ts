@@ -3,11 +3,20 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { agentOrchestrator } from '../agents/orchestrator.js';
 import { capabilities } from '../config/env.js';
+import { dedupeInFlight, TtlCache } from '../lib/cache.js';
+import { handleRouteError, sendError } from '../lib/httpError.js';
 import { getSupabaseAdmin, getSupabaseAuthClient, getUserSupabaseClient } from '../lib/supabase.js';
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
-import { ITEM_CATEGORIES } from '../types/domain.js';
+import { ITEM_CATEGORIES, ITEM_FULL_COLUMNS, ITEM_PUBLIC_COLUMNS } from '../types/domain.js';
 
 const router = Router();
+export const itemsCache = new TtlCache<unknown>(100);
+export const statsCache = new TtlCache<unknown>(10);
+
+export function invalidateItemsCaches(): void {
+  itemsCache.invalidatePrefix('items:');
+  statsCache.delete('stats');
+}
 
 const coordinatePairRefinement = (
   data: { latitude?: number | null; longitude?: number | null },
@@ -63,59 +72,90 @@ function generateTrackingCode(type: 'lost' | 'found'): string {
   return `${prefix}-${suffix}`;
 }
 
-// Public platform stats from real DB
+// Public platform stats from real DB (with short TTL + in-flight deduplication)
 router.get('/stats', async (_req, res) => {
   try {
-    const client = capabilities.hasSupabaseAdmin ? getSupabaseAdmin() : getSupabaseAuthClient();
-    const { data, error } = await client.rpc('get_platform_stats');
-    if (error) {
-      res.status(500).json({ error: error.message });
-      return;
+    if (process.env.NODE_ENV !== 'test') {
+      const cached = statsCache.get('stats');
+      if (cached) {
+        res.json(cached);
+        return;
+      }
     }
+
+    const fetchStats = async () => {
+      const client = capabilities.hasSupabaseAdmin ? getSupabaseAdmin() : getSupabaseAuthClient();
+      const { data, error } = await client.rpc('get_platform_stats');
+      if (error) throw new Error(error.message);
+      if (process.env.NODE_ENV !== 'test') {
+        statsCache.set('stats', data, 15_000);
+      }
+      return data;
+    };
+
+    const data = await dedupeInFlight('stats', fetchStats);
     res.json(data);
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to fetch stats' });
+    handleRouteError(res, error, 'Failed to fetch stats');
   }
 });
 
 // Public browse endpoint (NEVER exposes private_details)
 router.get('/', async (req, res) => {
   try {
-    const client = capabilities.hasSupabaseAdmin ? getSupabaseAdmin() : getSupabaseAuthClient();
-    const { type, category, search, status, limit = '24' } = req.query;
+    const { type, category, search, status, limit = '20' } = req.query;
+    const boundedLimit = Math.min(50, Math.max(1, Number(limit) || 20));
+    const cacheKey = `items:${String(type || '')}:${String(category || '')}:${String(status || '')}:${String(search || '').trim()}:${boundedLimit}`;
 
-    let query = client
-      .from('items')
-      .select('id, tracking_code, user_id, type, item_name, category, description, color, brand, location, latitude, longitude, event_date, approximate_time, image_url, status, ai_analysis, ai_analyzed_at, created_at')
-      .order('created_at', { ascending: false })
-      .limit(Math.min(100, Math.max(1, Number(limit) || 24)));
-
-    if (type === 'lost' || type === 'found') {
-      query = query.eq('type', type);
-    }
-    if (typeof category === 'string' && category && category !== 'All') {
-      query = query.eq('category', category);
-    }
-    if (typeof status === 'string' && status && status !== 'All') {
-      query = query.eq('status', status);
-    } else {
-      query = query.neq('status', 'closed');
-    }
-    if (typeof search === 'string' && search.trim()) {
-      const q = search.trim().replace(/[%_]/g, '');
-      query = query.or(
-        `item_name.ilike.%${q}%,description.ilike.%${q}%,location.ilike.%${q}%,color.ilike.%${q}%,brand.ilike.%${q}%,tracking_code.ilike.%${q}%`
-      );
+    if (process.env.NODE_ENV !== 'test') {
+      const cached = itemsCache.get(cacheKey);
+      if (cached) {
+        res.json({ items: cached });
+        return;
+      }
     }
 
-    const { data, error } = await query;
-    if (error) {
-      res.status(500).json({ error: error.message });
-      return;
-    }
-    res.json({ items: data || [] });
+    const fetchItems = async () => {
+      const client = capabilities.hasSupabaseAdmin ? getSupabaseAdmin() : getSupabaseAuthClient();
+      let query = client
+        .from('items')
+        .select(ITEM_PUBLIC_COLUMNS)
+        .order('created_at', { ascending: false })
+        .limit(boundedLimit);
+
+      if (type === 'lost' || type === 'found') {
+        query = query.eq('type', type);
+      }
+      if (typeof category === 'string' && category && category !== 'All') {
+        query = query.eq('category', category);
+      }
+      if (typeof status === 'string' && status && status !== 'All') {
+        query = query.eq('status', status);
+      } else {
+        query = query.neq('status', 'closed');
+      }
+      if (typeof search === 'string' && search.trim()) {
+        const q = search.trim().replace(/[%_,()]/g, '');
+        if (q) {
+          query = query.or(
+            `item_name.ilike.%${q}%,description.ilike.%${q}%,location.ilike.%${q}%,color.ilike.%${q}%,brand.ilike.%${q}%,tracking_code.ilike.%${q}%`
+          );
+        }
+      }
+
+      const { data, error } = await query;
+      if (error) throw new Error(error.message);
+      const list = data || [];
+      if (process.env.NODE_ENV !== 'test') {
+        itemsCache.set(cacheKey, list, 10_000);
+      }
+      return list;
+    };
+
+    const items = await dedupeInFlight(cacheKey, fetchItems);
+    res.json({ items });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to fetch items' });
+    handleRouteError(res, error, 'Failed to fetch items');
   }
 });
 
@@ -125,17 +165,18 @@ router.get('/my', requireAuth, async (req: AuthenticatedRequest, res) => {
     const supabase = getUserSupabaseClient(req.accessToken!);
     const { data: items, error } = await supabase
       .from('items')
-      .select('*, item_private_details(private_details)')
+      .select(`${ITEM_FULL_COLUMNS}, item_private_details(private_details)`)
       .eq('user_id', req.user!.id)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(50);
 
     if (error) {
-      res.status(500).json({ error: error.message });
+      sendError(res, 500, 'INTERNAL_ERROR', error.message);
       return;
     }
     res.json({ items: items || [] });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load user items' });
+    handleRouteError(res, error, 'Failed to load user items');
   }
 });
 
@@ -145,17 +186,17 @@ router.get('/:id', async (req, res) => {
     const client = capabilities.hasSupabaseAdmin ? getSupabaseAdmin() : getSupabaseAuthClient();
     const { data, error } = await client
       .from('items')
-      .select('id, tracking_code, user_id, type, item_name, category, description, color, brand, location, latitude, longitude, event_date, approximate_time, image_url, status, ai_analysis, ai_analyzed_at, created_at')
+      .select(ITEM_PUBLIC_COLUMNS)
       .eq('id', req.params.id)
       .single();
 
     if (error || !data) {
-      res.status(404).json({ error: 'Item not found.' });
+      sendError(res, 404, 'NOT_FOUND', 'Item not found.');
       return;
     }
     res.json({ item: data });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load item' });
+    handleRouteError(res, error, 'Failed to load item');
   }
 });
 
@@ -164,15 +205,24 @@ router.post('/', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const parsed = createItemSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Validation failed', issues: parsed.error.issues });
+      sendError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Validation failed',
+        parsed.error.issues
+      );
       return;
     }
 
     const input = parsed.data;
     if (input.type === 'found' && (!input.private_details || input.private_details.trim().length < 5)) {
-      res.status(400).json({
-        error: 'Private identifying details (at least 5 characters) are required for found items so the Ownership Verification Agent can protect true ownership.',
-      });
+      sendError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        'Private identifying details (at least 5 characters) are required for found items so the Ownership Verification Agent can protect true ownership.'
+      );
       return;
     }
 
@@ -199,11 +249,11 @@ router.post('/', requireAuth, async (req: AuthenticatedRequest, res) => {
         image_path: input.image_path || null,
         status: 'open',
       })
-      .select('*')
+      .select(ITEM_FULL_COLUMNS)
       .single();
 
     if (insertError || !created) {
-      res.status(500).json({ error: insertError?.message || 'Failed to save item report.' });
+      sendError(res, 500, 'INTERNAL_ERROR', insertError?.message || 'Failed to save item report.');
       return;
     }
 
@@ -218,7 +268,12 @@ router.post('/', requireAuth, async (req: AuthenticatedRequest, res) => {
       if (privErr) {
         // Roll back item if private details failed to save
         await userClient.from('items').delete().eq('id', created.id);
-        res.status(500).json({ error: `Failed to securely save private details: ${privErr.message}` });
+        sendError(
+          res,
+          500,
+          'INTERNAL_ERROR',
+          `Failed to securely save private details: ${privErr.message}`
+        );
         return;
       }
     }
@@ -236,10 +291,12 @@ router.post('/', requireAuth, async (req: AuthenticatedRequest, res) => {
       aiWarning = 'AI pipeline skipped: configure GEMINI_API_KEY and SUPABASE_SERVICE_ROLE_KEY in server/.env.';
     }
 
+    invalidateItemsCaches();
+
     // Re-fetch updated item after AI analysis
     const { data: latestItem } = await userClient
       .from('items')
-      .select('*')
+      .select(ITEM_FULL_COLUMNS)
       .eq('id', created.id)
       .single();
 
@@ -249,7 +306,7 @@ router.post('/', requireAuth, async (req: AuthenticatedRequest, res) => {
       aiWarning,
     });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to report item' });
+    handleRouteError(res, error, 'Failed to report item');
   }
 });
 
@@ -257,9 +314,12 @@ router.post('/', requireAuth, async (req: AuthenticatedRequest, res) => {
 router.post('/:id/analyze', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     if (!capabilities.hasGemini || !capabilities.hasSupabaseAdmin) {
-      res.status(503).json({
-        error: 'GEMINI_API_KEY and SUPABASE_SERVICE_ROLE_KEY must be configured in server/.env to run AI agents.',
-      });
+      sendError(
+        res,
+        503,
+        'SERVICE_UNAVAILABLE',
+        'GEMINI_API_KEY and SUPABASE_SERVICE_ROLE_KEY must be configured in server/.env to run AI agents.'
+      );
       return;
     }
 
@@ -271,20 +331,25 @@ router.post('/:id/analyze', requireAuth, async (req: AuthenticatedRequest, res) 
       .single();
 
     if (error || !item) {
-      res.status(404).json({ error: 'Item not found.' });
+      sendError(res, 404, 'NOT_FOUND', 'Item not found.');
       return;
     }
     if (item.user_id !== req.user!.id) {
-      res.status(403).json({ error: 'You can only trigger AI analysis for your own items.' });
+      sendError(res, 403, 'FORBIDDEN', 'You can only trigger AI analysis for your own items.');
       return;
     }
 
     const aiPipeline = await agentOrchestrator.runNewItemPipeline(item.id);
-    const { data: updated } = await userClient.from('items').select('*').eq('id', item.id).single();
+    invalidateItemsCaches();
+    const { data: updated } = await userClient
+      .from('items')
+      .select(ITEM_FULL_COLUMNS)
+      .eq('id', item.id)
+      .single();
 
     res.json({ item: updated, aiPipeline });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'AI analysis failed' });
+    handleRouteError(res, error, 'AI analysis failed');
   }
 });
 
@@ -293,7 +358,13 @@ router.patch('/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const parsed = updateItemSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update payload' });
+      sendError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid update payload',
+        parsed.error.issues
+      );
       return;
     }
 
@@ -303,16 +374,17 @@ router.patch('/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
       .update({ ...parsed.data, updated_at: new Date().toISOString() })
       .eq('id', req.params.id)
       .eq('user_id', req.user!.id)
-      .select('*')
+      .select(ITEM_FULL_COLUMNS)
       .single();
 
     if (error || !data) {
-      res.status(404).json({ error: 'Item not found or unauthorized.' });
+      sendError(res, 404, 'NOT_FOUND', 'Item not found or unauthorized.');
       return;
     }
+    invalidateItemsCaches();
     res.json({ item: data });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to update item' });
+    handleRouteError(res, error, 'Failed to update item');
   }
 });
 
@@ -327,7 +399,7 @@ router.delete('/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
       .single();
 
     if (!existing || existing.user_id !== req.user!.id) {
-      res.status(404).json({ error: 'Item not found or unauthorized.' });
+      sendError(res, 404, 'NOT_FOUND', 'Item not found or unauthorized.');
       return;
     }
 
@@ -342,12 +414,13 @@ router.delete('/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
       .eq('user_id', req.user!.id);
 
     if (error) {
-      res.status(500).json({ error: error.message });
+      sendError(res, 500, 'INTERNAL_ERROR', error.message);
       return;
     }
+    invalidateItemsCaches();
     res.json({ deleted: true });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to delete item' });
+    handleRouteError(res, error, 'Failed to delete item');
   }
 });
 

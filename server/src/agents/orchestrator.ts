@@ -1,10 +1,12 @@
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import {
+  ITEM_FULL_COLUMNS,
   ItemAnalysis,
   ItemRecord,
   VerificationAnswerInput,
   VerificationEvaluation,
   VerificationQuestion,
+  VerificationSessionRecord,
 } from '../types/domain.js';
 import { ItemDetectiveAgent } from './itemDetective.js';
 import { MatchmakerAgent } from './matchmaker.js';
@@ -57,7 +59,7 @@ export class AgentOrchestrator {
 
     const { data: item, error: itemError } = await admin
       .from('items')
-      .select('*')
+      .select(ITEM_FULL_COLUMNS)
       .eq('id', itemId)
       .single<ItemRecord>();
 
@@ -70,17 +72,6 @@ export class AgentOrchestrator {
     const analysis = await this.detective.analyze(item);
     const d1 = Date.now() - t1;
 
-    await admin
-      .from('items')
-      .update({
-        ai_analysis: analysis,
-        ai_analyzed_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', item.id);
-
-    const updatedItem: ItemRecord = { ...item, ai_analysis: analysis };
-
     const stage1Summary = `Identified "${analysis.item_name}" (${analysis.category}, ${analysis.color}) with ${analysis.visual_features.length} visual features.`;
     stages.push({
       agent: this.detective.name,
@@ -89,26 +80,43 @@ export class AgentOrchestrator {
       summary: stage1Summary,
       duration_ms: d1,
     });
-    await this.logStage({
-      itemId: item.id,
-      agentName: this.detective.name,
-      stage: 'image_and_attribute_extraction',
-      status: 'completed',
-      summary: stage1Summary,
-      payload: { category: analysis.category, color: analysis.color, feature_count: analysis.visual_features.length },
-      durationMs: d1,
-    });
 
-    // Stage 2: Agent 2 — Matchmaker
+    // Parallelize item update, stage log, and candidate pool fetch
     const oppositeType = item.type === 'lost' ? 'found' : 'lost';
-    const { data: candidatePool } = await admin
-      .from('items')
-      .select('*')
-      .eq('type', oppositeType)
-      .in('status', ['open', 'matched', 'verifying'])
-      .neq('user_id', item.user_id)
-      .order('created_at', { ascending: false })
-      .limit(20);
+    const [, , candidateRes] = await Promise.all([
+      admin
+        .from('items')
+        .update({
+          ai_analysis: analysis,
+          ai_analyzed_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', item.id),
+      this.logStage({
+        itemId: item.id,
+        agentName: this.detective.name,
+        stage: 'image_and_attribute_extraction',
+        status: 'completed',
+        summary: stage1Summary,
+        payload: {
+          category: analysis.category,
+          color: analysis.color,
+          feature_count: analysis.visual_features.length,
+        },
+        durationMs: d1,
+      }),
+      admin
+        .from('items')
+        .select(ITEM_FULL_COLUMNS)
+        .eq('type', oppositeType)
+        .in('status', ['open', 'matched', 'verifying'])
+        .neq('user_id', item.user_id)
+        .order('created_at', { ascending: false })
+        .limit(20),
+    ]);
+
+    const updatedItem: ItemRecord = { ...item, ai_analysis: analysis };
+    const candidatePool = candidateRes.data;
 
     // Prioritize same-category candidates first, then others up to 15
     const sortedCandidates = ((candidatePool || []) as ItemRecord[])
@@ -133,51 +141,52 @@ export class AgentOrchestrator {
       matchReasoning: string;
     }> = [];
 
-    for (const match of matchResults) {
-      const candidate = sortedCandidates.find((c) => c.id === match.candidate_item_id);
-      if (!candidate) continue;
+    const matchUpserts = matchResults
+      .map((match) => {
+        const candidate = sortedCandidates.find((c) => c.id === match.candidate_item_id);
+        if (!candidate) return null;
+        const lostItem = item.type === 'lost' ? updatedItem : candidate;
+        const foundItem = item.type === 'found' ? updatedItem : candidate;
+        return { match, lostItem, foundItem };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 
-      const lostItem = item.type === 'lost' ? updatedItem : candidate;
-      const foundItem = item.type === 'found' ? updatedItem : candidate;
+    const upsertResponses = await Promise.all(
+      matchUpserts.map(({ match, lostItem, foundItem }) =>
+        admin
+          .from('matches')
+          .upsert(
+            {
+              lost_item_id: lostItem.id,
+              found_item_id: foundItem.id,
+              confidence_score: match.confidence_score,
+              match_reasoning: match.match_reasoning,
+              matching_factors: match.matching_factors,
+              discrepancies: match.discrepancies,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'lost_item_id,found_item_id' }
+          )
+          .select('id')
+          .single()
+          .then((res) => ({ res, match, lostItem, foundItem }))
+      )
+    );
 
-      const { data: upserted, error: matchErr } = await admin
-        .from('matches')
-        .upsert(
-          {
-            lost_item_id: lostItem.id,
-            found_item_id: foundItem.id,
-            confidence_score: match.confidence_score,
-            match_reasoning: match.match_reasoning,
-            matching_factors: match.matching_factors,
-            discrepancies: match.discrepancies,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'lost_item_id,found_item_id' }
-        )
-        .select('id')
-        .single();
-
-      if (!matchErr && upserted) {
+    for (const { res, match, lostItem, foundItem } of upsertResponses) {
+      if (!res.error && res.data) {
         matchesCreated++;
         if (topConfidence === null || match.confidence_score > topConfidence) {
           topConfidence = match.confidence_score;
         }
         createdMatchesForNotify.push({
-          matchId: upserted.id,
+          matchId: res.data.id,
           lostItem,
           foundItem,
           confidenceScore: match.confidence_score,
           matchReasoning: match.match_reasoning,
         });
       }
-    }
-
-    if (matchesCreated > 0) {
-      await admin
-        .from('items')
-        .update({ status: 'matched', updated_at: new Date().toISOString() })
-        .eq('id', item.id)
-        .eq('status', 'open');
     }
 
     const stage2Summary = `Evaluated ${sortedCandidates.length} opposite-type items; found ${matchesCreated} match(es) >= ${this.matchmaker.minConfidenceThreshold}%.`;
@@ -188,21 +197,34 @@ export class AgentOrchestrator {
       summary: stage2Summary,
       duration_ms: d2,
     });
-    await this.logStage({
-      itemId: item.id,
-      agentName: this.matchmaker.name,
-      stage: 'semantic_matching',
-      status: 'completed',
-      summary: stage2Summary,
-      payload: { candidates_checked: sortedCandidates.length, matches_created: matchesCreated, top_confidence: topConfidence },
-      durationMs: d2,
-    });
 
-    // Stage 3/4: Agent 4 — Dispatch privacy-safe notifications
+    // Stage 3/4: Parallelize item status update, stage 2 log, and notification dispatches
     const t4 = Date.now();
-    for (const notifyItem of createdMatchesForNotify) {
-      await this.recovery.dispatchMatchNotifications(notifyItem);
-    }
+    await Promise.all([
+      matchesCreated > 0
+        ? admin
+            .from('items')
+            .update({ status: 'matched', updated_at: new Date().toISOString() })
+            .eq('id', item.id)
+            .eq('status', 'open')
+        : Promise.resolve(),
+      this.logStage({
+        itemId: item.id,
+        agentName: this.matchmaker.name,
+        stage: 'semantic_matching',
+        status: 'completed',
+        summary: stage2Summary,
+        payload: {
+          candidates_checked: sortedCandidates.length,
+          matches_created: matchesCreated,
+          top_confidence: topConfidence,
+        },
+        durationMs: d2,
+      }),
+      ...createdMatchesForNotify.map((notifyItem) =>
+        this.recovery.dispatchMatchNotifications(notifyItem)
+      ),
+    ]);
     const d4 = Date.now() - t4;
 
     const stage4Summary =
@@ -253,29 +275,26 @@ export class AgentOrchestrator {
       throw new Error('Only the owner of the lost item can initiate ownership verification.');
     }
 
-    // Reuse active awaiting_answers session if one exists
-    const { data: existingSession } = await admin
-      .from('verification_sessions')
-      .select('*')
-      .eq('match_id', matchId)
-      .eq('claimant_id', claimantUserId)
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    // Reuse active awaiting_answers session or fetch private details in parallel
+    const [{ data: existingSession }, { data: privateRow }] = await Promise.all([
+      admin
+        .from('verification_sessions')
+        .select('id, match_id, claimant_id, finder_id, questions, answers, ai_score, ai_feedback, passed, status, attempts, created_at')
+        .eq('match_id', matchId)
+        .eq('claimant_id', claimantUserId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      admin
+        .from('item_private_details')
+        .select('private_details')
+        .eq('item_id', foundItem.id)
+        .maybeSingle(),
+    ]);
 
-    if (existingSession && existingSession.status === 'awaiting_answers') {
+    if (existingSession && (existingSession.status === 'awaiting_answers' || existingSession.status === 'passed')) {
       return existingSession;
     }
-    if (existingSession && existingSession.status === 'passed') {
-      return existingSession;
-    }
-
-    // Securely fetch private details server-side ONLY
-    const { data: privateRow } = await admin
-      .from('item_private_details')
-      .select('private_details')
-      .eq('item_id', foundItem.id)
-      .maybeSingle();
 
     const tStart = Date.now();
     const questions = await this.verifier.generateChallenge(
@@ -293,34 +312,34 @@ export class AgentOrchestrator {
         finder_id: foundItem.user_id,
         questions,
         status: 'awaiting_answers',
-        attempts: (existingSession?.attempts || 0),
+        attempts: existingSession?.attempts || 0,
       })
-      .select('*')
+      .select('id, match_id, claimant_id, finder_id, questions, answers, ai_score, ai_feedback, passed, status, attempts, created_at')
       .single();
 
     if (sessionErr || !session) {
       throw new Error(`Could not create verification session: ${sessionErr?.message}`);
     }
 
-    await admin
-      .from('matches')
-      .update({ status: 'verification_started', updated_at: new Date().toISOString() })
-      .eq('id', matchId);
-
-    await admin
-      .from('items')
-      .update({ status: 'verifying', updated_at: new Date().toISOString() })
-      .in('id', [lostItem.id, foundItem.id]);
-
-    await this.logStage({
-      matchId,
-      itemId: foundItem.id,
-      agentName: this.verifier.name,
-      stage: 'challenge_generation',
-      status: 'completed',
-      summary: `Generated ${questions.length} privacy-preserving verification questions.`,
-      durationMs,
-    });
+    await Promise.all([
+      admin
+        .from('matches')
+        .update({ status: 'verification_started', updated_at: new Date().toISOString() })
+        .eq('id', matchId),
+      admin
+        .from('items')
+        .update({ status: 'verifying', updated_at: new Date().toISOString() })
+        .in('id', [lostItem.id, foundItem.id]),
+      this.logStage({
+        matchId,
+        itemId: foundItem.id,
+        agentName: this.verifier.name,
+        stage: 'challenge_generation',
+        status: 'completed',
+        summary: `Generated ${questions.length} privacy-preserving verification questions.`,
+        durationMs,
+      }),
+    ]);
 
     return session;
   }
@@ -330,7 +349,7 @@ export class AgentOrchestrator {
     claimantUserId: string,
     answers: VerificationAnswerInput[]
   ): Promise<{
-    session: Record<string, unknown>;
+    session: VerificationSessionRecord;
     evaluation: VerificationEvaluation;
     handoff?: { handoffId: string; handoffCode: string; suggestedPlan: string };
   }> {
@@ -338,7 +357,7 @@ export class AgentOrchestrator {
 
     const { data: match, error: matchErr } = await admin
       .from('matches')
-      .select('*, lost_item:items!matches_lost_item_id_fkey(*), found_item:items!matches_found_item_id_fkey(*)')
+      .select(`id, lost_item_id, found_item_id, status, lost_item:items!matches_lost_item_id_fkey(${ITEM_FULL_COLUMNS}), found_item:items!matches_found_item_id_fkey(${ITEM_FULL_COLUMNS})`)
       .eq('id', matchId)
       .single();
 
@@ -346,21 +365,28 @@ export class AgentOrchestrator {
       throw new Error('Match not found.');
     }
 
-    const lostItem = match.lost_item as ItemRecord;
-    const foundItem = match.found_item as ItemRecord;
+    const lostItem = match.lost_item as unknown as ItemRecord;
+    const foundItem = match.found_item as unknown as ItemRecord;
 
     if (lostItem.user_id !== claimantUserId) {
       throw new Error('Only the lost item owner can submit verification answers.');
     }
 
-    const { data: session } = await admin
-      .from('verification_sessions')
-      .select('*')
-      .eq('match_id', matchId)
-      .eq('claimant_id', claimantUserId)
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    const [{ data: session }, { data: privateRow }] = await Promise.all([
+      admin
+        .from('verification_sessions')
+        .select('id, match_id, claimant_id, finder_id, questions, answers, ai_score, ai_feedback, passed, status, attempts, created_at')
+        .eq('match_id', matchId)
+        .eq('claimant_id', claimantUserId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      admin
+        .from('item_private_details')
+        .select('private_details')
+        .eq('item_id', foundItem.id)
+        .maybeSingle(),
+    ]);
 
     if (!session) {
       throw new Error('No active verification session found. Start verification first.');
@@ -369,12 +395,6 @@ export class AgentOrchestrator {
     if (session.status === 'passed') {
       throw new Error('Ownership has already been verified for this match.');
     }
-
-    const { data: privateRow } = await admin
-      .from('item_private_details')
-      .select('private_details')
-      .eq('item_id', foundItem.id)
-      .maybeSingle();
 
     const tEval = Date.now();
     const evaluation = await this.verifier.evaluateAnswers(
@@ -399,43 +419,43 @@ export class AgentOrchestrator {
         updated_at: new Date().toISOString(),
       })
       .eq('id', session.id)
-      .select('*')
-      .single();
+      .select('id, match_id, claimant_id, finder_id, questions, answers, ai_score, ai_feedback, passed, status, attempts, created_at')
+      .single<VerificationSessionRecord>();
 
     if (updateErr || !updatedSession) {
       throw new Error(`Failed to save verification result: ${updateErr?.message}`);
     }
 
-    await this.logStage({
-      matchId,
-      itemId: foundItem.id,
-      agentName: this.verifier.name,
-      stage: 'ownership_evaluation',
-      status: 'completed',
-      summary: `Verification ${newStatus.toUpperCase()} with AI score ${evaluation.ai_score}%.`,
-      payload: { ai_score: evaluation.ai_score, passed: evaluation.passed },
-      durationMs: evalDuration,
-    });
-
     if (evaluation.passed) {
-      await admin
-        .from('matches')
-        .update({ status: 'verified', updated_at: new Date().toISOString() })
-        .eq('id', matchId);
-
-      await admin
-        .from('items')
-        .update({ status: 'verified', updated_at: new Date().toISOString() })
-        .in('id', [lostItem.id, foundItem.id]);
-
       const tHandoff = Date.now();
-      const handoff = await this.recovery.initiateHandoff({
-        matchId,
-        verificationSessionId: session.id,
-        lostItem,
-        foundItem,
-        aiScore: evaluation.ai_score,
-      });
+      const [, , , handoff] = await Promise.all([
+        this.logStage({
+          matchId,
+          itemId: foundItem.id,
+          agentName: this.verifier.name,
+          stage: 'ownership_evaluation',
+          status: 'completed',
+          summary: `Verification ${newStatus.toUpperCase()} with AI score ${evaluation.ai_score}%.`,
+          payload: { ai_score: evaluation.ai_score, passed: evaluation.passed },
+          durationMs: evalDuration,
+        }),
+        admin
+          .from('matches')
+          .update({ status: 'verified', updated_at: new Date().toISOString() })
+          .eq('id', matchId),
+        admin
+          .from('items')
+          .update({ status: 'verified', updated_at: new Date().toISOString() })
+          .in('id', [lostItem.id, foundItem.id]),
+        this.recovery.initiateHandoff({
+          matchId,
+          verificationSessionId: session.id,
+          lostItem,
+          foundItem,
+          aiScore: evaluation.ai_score,
+        }),
+      ]);
+
       await this.logStage({
         matchId,
         agentName: this.recovery.name,
@@ -446,23 +466,34 @@ export class AgentOrchestrator {
       });
 
       return { session: updatedSession, evaluation, handoff };
-    } else {
-      await admin
+    }
+
+    await Promise.all([
+      this.logStage({
+        matchId,
+        itemId: foundItem.id,
+        agentName: this.verifier.name,
+        stage: 'ownership_evaluation',
+        status: 'completed',
+        summary: `Verification ${newStatus.toUpperCase()} with AI score ${evaluation.ai_score}%.`,
+        payload: { ai_score: evaluation.ai_score, passed: evaluation.passed },
+        durationMs: evalDuration,
+      }),
+      admin
         .from('matches')
         .update({ status: 'rejected', updated_at: new Date().toISOString() })
-        .eq('id', matchId);
-
-      await admin.from('notifications').insert({
+        .eq('id', matchId),
+      admin.from('notifications').insert({
         user_id: lostItem.user_id,
         type: 'verification_failed',
         title: 'Ownership Verification Did Not Pass',
         message: `Verification score was ${evaluation.ai_score}%. ${evaluation.ai_feedback}`,
         related_item_id: lostItem.id,
         related_match_id: matchId,
-      });
+      }),
+    ]);
 
-      return { session: updatedSession, evaluation };
-    }
+    return { session: updatedSession, evaluation };
   }
 }
 

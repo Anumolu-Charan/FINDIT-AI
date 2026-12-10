@@ -1,46 +1,31 @@
 import { Bell, CheckCheck } from 'lucide-react';
-import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/AppShell';
-import { apiRequest } from '../lib/api';
-import { NotificationRecord } from '../types';
+import { useAuth } from '../context/AuthContext';
+import { useNotifications } from '../hooks/useNotifications';
 
 export function NotificationsPage() {
-  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  const loadNotifications = () => {
-    setLoading(true);
-    apiRequest<{ notifications: NotificationRecord[] }>('/api/notifications')
-      .then((res) => setNotifications(res.notifications || []))
-      .finally(() => setLoading(false));
-  };
-
-  useEffect(() => {
-    loadNotifications();
-  }, []);
-
-  const markRead = async (id: string) => {
-    await apiRequest(`/api/notifications/${id}/read`, { method: 'PATCH' });
-    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
-  };
-
-  const markAllRead = async () => {
-    await apiRequest('/api/notifications/read-all', { method: 'POST' });
-    setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
-  };
+  const { user } = useAuth();
+  const { notifications, loading, error, markRead, markAllRead } = useNotifications(user?.id);
 
   return (
     <AppShell title="Notifications" subtitle="Alerts from Matchmaker, Verification, and Recovery agents.">
       <div className="mb-5 flex justify-end">
         <button
-          onClick={markAllRead}
+          type="button"
+          onClick={() => void markAllRead()}
           className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10"
         >
           <CheckCheck className="h-4 w-4 text-cyan-300" />
           Mark All as Read
         </button>
       </div>
+
+      {error && (
+        <div role="alert" className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
+          {error}
+        </div>
+      )}
 
       {loading ? (
         <div className="space-y-3">
@@ -84,7 +69,8 @@ export function NotificationsPage() {
                 )}
                 {!n.is_read && (
                   <button
-                    onClick={() => markRead(n.id)}
+                    type="button"
+                    onClick={() => void markRead(n.id)}
                     className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5"
                   >
                     Mark Read

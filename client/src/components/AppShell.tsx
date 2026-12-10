@@ -12,11 +12,10 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest } from '../lib/api';
-import { NotificationRecord } from '../types';
+import { useNotifications } from '../hooks/useNotifications';
 import { Logo } from './Logo';
 
 const NAV_ITEMS = [
@@ -42,25 +41,20 @@ export function AppShell({
   const { profile, user, signOut } = useAuth();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const { unreadCount } = useNotifications(user?.id);
 
-  useEffect(() => {
-    if (!user) return;
-    apiRequest<{ notifications: NotificationRecord[] }>('/api/notifications')
-      .then((res) => {
-        setUnreadCount(res.notifications.filter((n) => !n.is_read).length);
-      })
-      .catch(() => {});
-  }, [user, title]);
-
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
     await signOut();
     navigate('/');
-  };
+  }, [navigate, signOut]);
 
-  const navItems = profile?.is_admin
-    ? [...NAV_ITEMS, { to: '/admin', label: 'Admin Moderation', icon: ShieldAlert }]
-    : NAV_ITEMS;
+  const navItems = useMemo(
+    () =>
+      profile?.is_admin
+        ? [...NAV_ITEMS, { to: '/admin', label: 'Admin Moderation', icon: ShieldAlert }]
+        : NAV_ITEMS,
+    [profile?.is_admin]
+  );
 
   const navContent = (
     <div className="flex h-full flex-col justify-between p-4">
@@ -108,6 +102,7 @@ export function AppShell({
           <p className="truncate text-xs text-slate-400">{profile?.email || user?.email}</p>
         </div>
         <button
+          type="button"
           onClick={handleLogout}
           className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-300"
         >
@@ -120,18 +115,18 @@ export function AppShell({
 
   return (
     <div className="min-h-screen bg-[#050816] text-slate-100 lg:flex">
-      {/* Desktop sidebar */}
       <aside className="hidden w-64 shrink-0 border-r border-white/10 bg-[#0B1023]/95 lg:block">
         <div className="sticky top-0 h-screen">{navContent}</div>
       </aside>
 
-      {/* Mobile drawer */}
       {sidebarOpen && (
         <div className="fixed inset-0 z-50 flex lg:hidden">
           <div className="fixed inset-0 bg-black/70 backdrop-blur-sm" onClick={() => setSidebarOpen(false)} />
           <aside className="relative z-10 w-72 border-r border-white/10 bg-[#0B1023]">
             <button
+              type="button"
               onClick={() => setSidebarOpen(false)}
+              aria-label="Close navigation"
               className="absolute right-3 top-4 rounded-lg p-1.5 text-slate-400 hover:bg-white/5"
             >
               <X className="h-5 w-5" />
@@ -141,12 +136,12 @@ export function AppShell({
         </div>
       )}
 
-      {/* Main area */}
       <div className="flex-1 min-w-0">
         <header className="sticky top-0 z-30 border-b border-white/10 bg-[#050816]/85 backdrop-blur-xl">
           <div className="flex items-center justify-between px-4 py-4 sm:px-8">
             <div className="flex items-center gap-3">
               <button
+                type="button"
                 onClick={() => setSidebarOpen(true)}
                 className="rounded-lg border border-white/10 p-2 text-slate-300 hover:bg-white/5 lg:hidden"
                 aria-label="Open navigation"

@@ -1,6 +1,7 @@
 import { NextFunction, Request, Response } from 'express';
 import { User } from '@supabase/supabase-js';
 import { capabilities } from '../config/env.js';
+import { handleRouteError, sendError } from '../lib/httpError.js';
 import { getSupabaseAdmin, getUserSupabaseClient, verifyUserToken } from '../lib/supabase.js';
 
 export interface AuthenticatedRequest extends Request {
@@ -17,19 +18,19 @@ export async function requireAuth(
   try {
     const header = req.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
+      sendError(res, 401, 'UNAUTHORIZED', 'Authentication required. Missing Bearer token.');
       return;
     }
 
     const token = header.slice('Bearer '.length).trim();
     if (!token) {
-      res.status(401).json({ error: 'Invalid authorization token.' });
+      sendError(res, 401, 'UNAUTHORIZED', 'Invalid authorization token.');
       return;
     }
 
     const user = await verifyUserToken(token);
     if (!user) {
-      res.status(401).json({ error: 'Invalid or expired session token.' });
+      sendError(res, 401, 'UNAUTHORIZED', 'Invalid or expired session token.');
       return;
     }
 
@@ -37,8 +38,7 @@ export async function requireAuth(
     req.accessToken = token;
     next();
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Authentication verification failed';
-    res.status(500).json({ error: message });
+    handleRouteError(res, error, 'Authentication verification failed');
   }
 }
 
@@ -49,7 +49,7 @@ export async function requireAdmin(
 ): Promise<void> {
   try {
     if (!req.user || !req.accessToken) {
-      res.status(401).json({ error: 'Authentication required.' });
+      sendError(res, 401, 'UNAUTHORIZED', 'Authentication required.');
       return;
     }
 
@@ -64,19 +64,18 @@ export async function requireAdmin(
       .maybeSingle();
 
     if (error) {
-      res.status(500).json({ error: error.message });
+      sendError(res, 500, 'INTERNAL_ERROR', error.message);
       return;
     }
 
     if (!profile?.is_admin) {
-      res.status(403).json({ error: 'Administrator access required.' });
+      sendError(res, 403, 'FORBIDDEN', 'Administrator access required.');
       return;
     }
 
     req.isAdmin = true;
     next();
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Admin verification failed';
-    res.status(500).json({ error: message });
+    handleRouteError(res, error, 'Admin verification failed');
   }
 }

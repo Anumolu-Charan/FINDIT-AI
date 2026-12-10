@@ -2,10 +2,14 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { capabilities } from '../config/env.js';
+import { handleRouteError, sendError } from '../lib/httpError.js';
 import { getSupabaseAdmin, getUserSupabaseClient } from '../lib/supabase.js';
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
+import { invalidateItemsCaches } from './items.js';
 
 const router = Router();
+const HANDOFF_COLUMNS =
+  'id, match_id, verification_session_id, lost_user_id, found_user_id, handoff_code, suggested_meetup_plan, meetup_location, meetup_time, claimant_confirmed, finder_confirmed, status, messages, created_at, updated_at';
 
 const scheduleSchema = z.object({
   meetup_location: z.string().trim().min(3).max(250),
@@ -24,7 +28,7 @@ router.get('/', requireAuth, async (req: AuthenticatedRequest, res) => {
       .from('recovery_handoffs')
       .select(
         `
-        *,
+        ${HANDOFF_COLUMNS},
         match:matches(
           id, confidence_score, status,
           lost_item:items!matches_lost_item_id_fkey(id, tracking_code, item_name, image_url, location),
@@ -32,15 +36,16 @@ router.get('/', requireAuth, async (req: AuthenticatedRequest, res) => {
         )
       `
       )
-      .order('updated_at', { ascending: false });
+      .order('updated_at', { ascending: false })
+      .limit(20);
 
     if (error) {
-      res.status(500).json({ error: error.message });
+      sendError(res, 500, 'INTERNAL_ERROR', error.message);
       return;
     }
     res.json({ handoffs: data || [] });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load recovery handoffs' });
+    handleRouteError(res, error, 'Failed to load recovery handoffs');
   }
 });
 
@@ -50,17 +55,17 @@ router.get('/match/:matchId', requireAuth, async (req: AuthenticatedRequest, res
     const userClient = getUserSupabaseClient(req.accessToken!);
     const { data, error } = await userClient
       .from('recovery_handoffs')
-      .select('*')
+      .select(HANDOFF_COLUMNS)
       .eq('match_id', req.params.matchId)
       .maybeSingle();
 
     if (error) {
-      res.status(500).json({ error: error.message });
+      sendError(res, 500, 'INTERNAL_ERROR', error.message);
       return;
     }
     res.json({ handoff: data });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load handoff' });
+    handleRouteError(res, error, 'Failed to load handoff');
   }
 });
 
@@ -69,7 +74,13 @@ router.patch('/:id/schedule', requireAuth, async (req: AuthenticatedRequest, res
   try {
     const parsed = scheduleSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid schedule fields' });
+      sendError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid schedule fields',
+        parsed.error.issues
+      );
       return;
     }
 
@@ -83,11 +94,11 @@ router.patch('/:id/schedule', requireAuth, async (req: AuthenticatedRequest, res
         updated_at: new Date().toISOString(),
       })
       .eq('id', req.params.id)
-      .select('*')
+      .select(HANDOFF_COLUMNS)
       .single();
 
     if (error || !data) {
-      res.status(404).json({ error: 'Recovery handoff not found or unauthorized.' });
+      sendError(res, 404, 'NOT_FOUND', 'Recovery handoff not found or unauthorized.');
       return;
     }
 
@@ -107,7 +118,7 @@ router.patch('/:id/schedule', requireAuth, async (req: AuthenticatedRequest, res
 
     res.json({ handoff: data });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to schedule meetup' });
+    handleRouteError(res, error, 'Failed to schedule meetup');
   }
 });
 
@@ -116,19 +127,25 @@ router.post('/:id/messages', requireAuth, async (req: AuthenticatedRequest, res)
   try {
     const parsed = messageSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Message text is required' });
+      sendError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Message text is required',
+        parsed.error.issues
+      );
       return;
     }
 
     const userClient = getUserSupabaseClient(req.accessToken!);
     const { data: handoff, error: fetchErr } = await userClient
       .from('recovery_handoffs')
-      .select('*')
+      .select(HANDOFF_COLUMNS)
       .eq('id', req.params.id)
       .single();
 
     if (fetchErr || !handoff) {
-      res.status(404).json({ error: 'Recovery handoff not found or unauthorized.' });
+      sendError(res, 404, 'NOT_FOUND', 'Recovery handoff not found or unauthorized.');
       return;
     }
 
@@ -156,17 +173,17 @@ router.post('/:id/messages', requireAuth, async (req: AuthenticatedRequest, res)
         updated_at: new Date().toISOString(),
       })
       .eq('id', req.params.id)
-      .select('*')
+      .select(HANDOFF_COLUMNS)
       .single();
 
     if (updateErr || !updated) {
-      res.status(500).json({ error: updateErr?.message || 'Failed to send message' });
+      sendError(res, 500, 'INTERNAL_ERROR', updateErr?.message || 'Failed to send message');
       return;
     }
 
     res.json({ handoff: updated });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to send message' });
+    handleRouteError(res, error, 'Failed to send message');
   }
 });
 
@@ -176,19 +193,19 @@ router.post('/:id/confirm', requireAuth, async (req: AuthenticatedRequest, res) 
     const userClient = getUserSupabaseClient(req.accessToken!);
     const { data: handoff, error: fetchErr } = await userClient
       .from('recovery_handoffs')
-      .select('*')
+      .select(HANDOFF_COLUMNS)
       .eq('id', req.params.id)
       .single();
 
     if (fetchErr || !handoff) {
-      res.status(404).json({ error: 'Recovery handoff not found or unauthorized.' });
+      sendError(res, 404, 'NOT_FOUND', 'Recovery handoff not found or unauthorized.');
       return;
     }
 
     const isClaimant = handoff.lost_user_id === req.user!.id;
     const isFinder = handoff.found_user_id === req.user!.id;
     if (!isClaimant && !isFinder) {
-      res.status(403).json({ error: 'Unauthorized to confirm this handoff.' });
+      sendError(res, 403, 'FORBIDDEN', 'Unauthorized to confirm this handoff.');
       return;
     }
 
@@ -205,11 +222,11 @@ router.post('/:id/confirm', requireAuth, async (req: AuthenticatedRequest, res) 
         updated_at: new Date().toISOString(),
       })
       .eq('id', req.params.id)
-      .select('*')
+      .select(HANDOFF_COLUMNS)
       .single();
 
     if (updateErr || !updated) {
-      res.status(500).json({ error: updateErr?.message || 'Failed to confirm handoff' });
+      sendError(res, 500, 'INTERNAL_ERROR', updateErr?.message || 'Failed to confirm handoff');
       return;
     }
 
@@ -221,13 +238,6 @@ router.post('/:id/confirm', requireAuth, async (req: AuthenticatedRequest, res) 
         .eq('id', handoff.match_id)
         .select('lost_item_id, found_item_id')
         .single();
-
-      if (match) {
-        await admin
-          .from('items')
-          .update({ status: 'recovered', updated_at: new Date().toISOString() })
-          .in('id', [match.lost_item_id, match.found_item_id]);
-      }
 
       const notes = [
         {
@@ -245,14 +255,24 @@ router.post('/:id/confirm', requireAuth, async (req: AuthenticatedRequest, res) 
           related_match_id: handoff.match_id,
         },
       ];
-      await admin
-        .from('notifications')
-        .insert(handoff.lost_user_id === handoff.found_user_id ? [notes[0]] : notes);
+
+      await Promise.all([
+        match
+          ? admin
+              .from('items')
+              .update({ status: 'recovered', updated_at: new Date().toISOString() })
+              .in('id', [match.lost_item_id, match.found_item_id])
+          : Promise.resolve(),
+        admin
+          .from('notifications')
+          .insert(handoff.lost_user_id === handoff.found_user_id ? [notes[0]] : notes),
+      ]);
+      invalidateItemsCaches();
     }
 
     res.json({ handoff: updated });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to confirm handoff' });
+    handleRouteError(res, error, 'Failed to confirm handoff');
   }
 });
 

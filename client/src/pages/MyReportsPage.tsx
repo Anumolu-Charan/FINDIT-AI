@@ -1,57 +1,57 @@
 import { Lock, RefreshCw, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { AppShell } from '../components/AppShell';
 import { StatusBadge, TypeBadge } from '../components/StatusBadge';
+import { useMyItems } from '../hooks/useItems';
 import { apiRequest } from '../lib/api';
-import { ItemRecord } from '../types';
 
 export function MyReportsPage() {
-  const [items, setItems] = useState<ItemRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { items, setItems, loading, error, refresh } = useMyItems();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
-  const loadMyItems = () => {
-    setLoading(true);
-    apiRequest<{ items: ItemRecord[] }>('/api/items/my')
-      .then((res) => setItems(res.items || []))
-      .finally(() => setLoading(false));
-  };
+  const reAnalyze = useCallback(
+    async (id: string) => {
+      setBusyId(id);
+      setMessage(null);
+      try {
+        await apiRequest(`/api/items/${id}/analyze`, { method: 'POST' });
+        setMessage('AI analysis & matching refreshed.');
+        await refresh();
+      } catch (err) {
+        setMessage(err instanceof Error ? err.message : 'AI analysis failed');
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [refresh]
+  );
 
-  useEffect(() => {
-    loadMyItems();
-  }, []);
-
-  const reAnalyze = async (id: string) => {
-    setBusyId(id);
-    setMessage(null);
-    try {
-      await apiRequest(`/api/items/${id}/analyze`, { method: 'POST' });
-      setMessage('AI analysis & matching refreshed.');
-      loadMyItems();
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : 'AI analysis failed');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const deleteItem = async (id: string) => {
-    if (!confirm('Delete this report permanently?')) return;
-    setBusyId(id);
-    try {
-      await apiRequest(`/api/items/${id}`, { method: 'DELETE' });
-      setItems((prev) => prev.filter((i) => i.id !== id));
-    } finally {
-      setBusyId(null);
-    }
-  };
+  const deleteItem = useCallback(
+    async (id: string) => {
+      if (!confirm('Delete this report permanently?')) return;
+      setBusyId(id);
+      try {
+        await apiRequest(`/api/items/${id}`, { method: 'DELETE' });
+        setItems((prev) => prev.filter((i) => i.id !== id));
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [setItems]
+  );
 
   return (
     <AppShell title="My Reports" subtitle="Manage your lost and found item reports and trigger AI re-matching.">
       {message && (
-        <div className="mb-5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3.5 text-xs text-cyan-200">
+        <div role="status" className="mb-5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3.5 text-xs text-cyan-200">
           {message}
+        </div>
+      )}
+
+      {error && (
+        <div role="alert" className="mb-5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-200">
+          {error}
         </div>
       )}
 
@@ -108,7 +108,8 @@ export function MyReportsPage() {
 
                   <div className="flex shrink-0 items-center gap-2">
                     <button
-                      onClick={() => reAnalyze(item.id)}
+                      type="button"
+                      onClick={() => void reAnalyze(item.id)}
                       disabled={busyId === item.id}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/30 bg-violet-500/15 px-3 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-50"
                     >
@@ -116,7 +117,8 @@ export function MyReportsPage() {
                       Run AI Match
                     </button>
                     <button
-                      onClick={() => deleteItem(item.id)}
+                      type="button"
+                      onClick={() => void deleteItem(item.id)}
                       disabled={busyId === item.id}
                       className="inline-flex items-center gap-1 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
                     >

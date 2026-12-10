@@ -1,7 +1,10 @@
 import { Router } from 'express';
 import { capabilities } from '../config/env.js';
+import { handleRouteError, sendError } from '../lib/httpError.js';
 import { getSupabaseAdmin, getUserSupabaseClient } from '../lib/supabase.js';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../middleware/auth.js';
+import { ITEM_FULL_COLUMNS, ItemRecord } from '../types/domain.js';
+import { invalidateItemsCaches } from './items.js';
 
 const router = Router();
 
@@ -16,6 +19,17 @@ interface RawVerificationSession {
   attempts: number;
 }
 
+interface ReporterSummary {
+  id: string;
+  full_name: string;
+  email: string;
+}
+
+interface AdminRawItemRow extends ItemRecord {
+  reporter: ReporterSummary | ReporterSummary[] | null;
+  item_private_details: Array<{ item_id: string }> | { item_id: string } | null;
+}
+
 // List all reports with verification flags for admin moderation (never exposes raw private_details)
 router.get('/items', async (req: AuthenticatedRequest, res) => {
   try {
@@ -23,21 +37,20 @@ router.get('/items', async (req: AuthenticatedRequest, res) => {
       ? getSupabaseAdmin()
       : getUserSupabaseClient(req.accessToken!);
 
-    const { type, status, search } = req.query;
+    const { type, status, search, limit = '50' } = req.query;
+    const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 50));
 
     let query = client
       .from('items')
       .select(
         `
-        id, tracking_code, user_id, type, item_name, category, description,
-        color, brand, location, latitude, longitude, event_date, approximate_time,
-        image_url, image_path, status, ai_analysis, ai_analyzed_at, created_at, updated_at,
+        ${ITEM_FULL_COLUMNS},
         reporter:profiles!items_user_id_fkey(id, full_name, email),
         item_private_details(item_id)
       `
       )
       .order('created_at', { ascending: false })
-      .limit(200);
+      .limit(boundedLimit);
 
     if (type === 'lost' || type === 'found') {
       query = query.eq('type', type);
@@ -46,19 +59,21 @@ router.get('/items', async (req: AuthenticatedRequest, res) => {
       query = query.eq('status', status);
     }
     if (typeof search === 'string' && search.trim()) {
-      const q = search.trim().replace(/[%_]/g, '');
-      query = query.or(
-        `item_name.ilike.%${q}%,description.ilike.%${q}%,location.ilike.%${q}%,tracking_code.ilike.%${q}%`
-      );
+      const q = search.trim().replace(/[%_,()]/g, '');
+      if (q) {
+        query = query.or(
+          `item_name.ilike.%${q}%,description.ilike.%${q}%,location.ilike.%${q}%,tracking_code.ilike.%${q}%`
+        );
+      }
     }
 
     const { data: items, error } = await query;
     if (error) {
-      res.status(500).json({ error: error.message });
+      sendError(res, 500, 'INTERNAL_ERROR', error.message);
       return;
     }
 
-    const itemRows = items || [];
+    const itemRows = (items || []) as AdminRawItemRow[];
     const itemIds = itemRows.map((i) => i.id);
 
     const matchByItem = new Map<string, Array<{ id: string; status: string }>>();
@@ -87,19 +102,17 @@ router.get('/items', async (req: AuthenticatedRequest, res) => {
           .select('id, match_id, status, ai_score, passed, attempts')
           .in('match_id', matchIds);
 
-        for (const s of sessions || []) {
+        for (const s of (sessions || []) as RawVerificationSession[]) {
           const list = sessionsByMatch.get(s.match_id) || [];
-          list.push(s as RawVerificationSession);
+          list.push(s);
           sessionsByMatch.set(s.match_id, list);
         }
       }
     }
 
     const enriched = itemRows.map((item) => {
-      const rawPriv = (item as Record<string, unknown>).item_private_details;
-      const hasPrivateDetails = Array.isArray(rawPriv)
-        ? rawPriv.length > 0
-        : Boolean(rawPriv);
+      const { item_private_details: rawPriv, reporter: rawReporter, ...safeItem } = item;
+      const hasPrivateDetails = Array.isArray(rawPriv) ? rawPriv.length > 0 : Boolean(rawPriv);
 
       const itemMatches = matchByItem.get(item.id) || [];
       const relatedSessions = itemMatches.flatMap((m) => sessionsByMatch.get(m.id) || []);
@@ -112,12 +125,11 @@ router.get('/items', async (req: AuthenticatedRequest, res) => {
       if (relatedSessions.some((s) => s.status === 'failed')) flags.push('Failed Verification');
       if (relatedSessions.some((s) => s.status === 'passed')) flags.push('Verified Ownership');
 
-      const reporter = Array.isArray(item.reporter) ? item.reporter[0] : item.reporter;
-      const { item_private_details: _omitted, ...safeItem } = item as Record<string, unknown>;
+      const reporter = Array.isArray(rawReporter) ? rawReporter[0] ?? null : rawReporter;
 
       return {
         ...safeItem,
-        reporter: reporter || null,
+        reporter,
         verification_flags: {
           has_private_details: hasPrivateDetails,
           ai_analyzed: Boolean(item.ai_analyzed_at),
@@ -131,7 +143,7 @@ router.get('/items', async (req: AuthenticatedRequest, res) => {
 
     res.json({ items: enriched });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load admin items' });
+    handleRouteError(res, error, 'Failed to load admin items');
   }
 });
 
@@ -149,12 +161,12 @@ router.delete('/items/:id', async (req: AuthenticatedRequest, res) => {
       .maybeSingle();
 
     if (fetchError) {
-      res.status(500).json({ error: fetchError.message });
+      sendError(res, 500, 'INTERNAL_ERROR', fetchError.message);
       return;
     }
 
     if (!existing) {
-      res.status(404).json({ error: 'Item not found.' });
+      sendError(res, 404, 'NOT_FOUND', 'Item not found.');
       return;
     }
 
@@ -168,13 +180,14 @@ router.delete('/items/:id', async (req: AuthenticatedRequest, res) => {
       .eq('id', req.params.id);
 
     if (deleteError) {
-      res.status(500).json({ error: deleteError.message });
+      sendError(res, 500, 'INTERNAL_ERROR', deleteError.message);
       return;
     }
 
+    invalidateItemsCaches();
     res.json({ deleted: true, id: req.params.id });
   } catch (error) {
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to delete item' });
+    handleRouteError(res, error, 'Failed to delete item');
   }
 });
 

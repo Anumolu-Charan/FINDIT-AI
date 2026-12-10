@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Type } from '@google/genai';
-import { GEMINI_MODEL, getGeminiClient, safeJsonParse } from '../lib/gemini.js';
+import { GEMINI_MODEL, generateContentWithTimeout, safeJsonParse } from '../lib/gemini.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import { ItemRecord } from '../types/domain.js';
 
@@ -67,8 +67,7 @@ export class RecoveryCoordinatorAgent {
     };
 
     try {
-      const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
+      const response = await generateContentWithTimeout({
         model: GEMINI_MODEL,
         contents: `You are Agent 4 (Recovery Coordinator Agent) in FindIt AI.
 Ownership verification has PASSED (${aiScore}%). Suggest a concise, practical, safety-first public meetup plan to hand over the item.
@@ -88,10 +87,10 @@ Safety rules: recommend daytime hours, a staffed public venue or security/lost-a
             required: ['suggested_meetup_plan', 'recommended_location'],
           },
         },
-      });
+      }, 10_000);
       plan = safeJsonParse<HandoffPlanOutput>(response.text, plan);
     } catch {
-      // Fall back to safe deterministic plan if Gemini call fails
+      // Fall back to safe deterministic plan if Gemini call fails or times out
     }
 
     const initialMessages = [

@@ -5,6 +5,7 @@ import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
 import { env } from './config/env.js';
+import { sendError } from './lib/httpError.js';
 import adminRouter from './routes/admin.js';
 import dashboardRouter from './routes/dashboard.js';
 import healthRouter from './routes/health.js';
@@ -53,7 +54,7 @@ export function createApp() {
   app.use('/api/admin', adminRouter);
 
   app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API route not found' });
+    sendError(res, 404, 'NOT_FOUND', 'API route not found');
   });
 
   if (fs.existsSync(clientIndexPath)) {
@@ -63,7 +64,7 @@ export function createApp() {
     });
   } else {
     app.use((_req, res) => {
-      res.status(404).json({ error: 'API route not found' });
+      sendError(res, 404, 'NOT_FOUND', 'API route not found');
     });
   }
 

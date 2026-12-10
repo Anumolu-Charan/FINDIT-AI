@@ -130,9 +130,10 @@ function resetMockState() {
 
 function createMockSupabaseClient() {
   const buildQuery = (table: keyof MockState) => {
-    let op: 'select' | 'insert' | 'delete' = 'select';
+    let op: 'select' | 'insert' | 'update' | 'delete' = 'select';
     let selectClause = '*';
     let insertPayload: Record<string, unknown> | null = null;
+    let updatePayload: Record<string, unknown> | null = null;
     const filters: Array<(row: Record<string, unknown>) => boolean> = [];
 
     const execute = (): { data: unknown; error: null } => {
@@ -144,6 +145,20 @@ function createMockSupabaseClient() {
         };
         (mockState[table] as Array<Record<string, unknown>>).push(record);
         return { data: [record], error: null };
+      }
+
+      if (op === 'update' && updatePayload) {
+        const current = mockState[table] as Array<Record<string, unknown>>;
+        const updatedRows: Array<Record<string, unknown>> = [];
+        mockState[table] = current.map((row) => {
+          if (filters.every((fn) => fn(row))) {
+            const next = { ...row, ...updatePayload };
+            updatedRows.push(next);
+            return next;
+          }
+          return row;
+        }) as never;
+        return { data: updatedRows, error: null };
       }
 
       if (op === 'delete') {
@@ -207,6 +222,11 @@ function createMockSupabaseClient() {
       insert(payload: Record<string, unknown>) {
         op = 'insert';
         insertPayload = payload;
+        return builder;
+      },
+      update(payload: Record<string, unknown>) {
+        op = 'update';
+        updatePayload = payload;
         return builder;
       },
       delete() {
@@ -438,6 +458,8 @@ describe('FindIt AI HTTP API Routes', () => {
         }),
       });
       expect(badLatRes.status).toBe(400);
+      const badLatBody = (await badLatRes.json()) as { error: string; code: string };
+      expect(badLatBody.code).toBe('VALIDATION_ERROR');
 
       const partialCoordRes = await fetch(`${baseUrl}/api/items`, {
         method: 'POST',
@@ -606,6 +628,63 @@ describe('FindIt AI HTTP API Routes', () => {
       expect(res.headers.get('content-type')).toContain('text/html');
       const html = await res.text();
       expect(html).toContain('FindIt AI');
+    });
+  });
+
+  describe('Standardized Error Contracts & Edge Cases', () => {
+    it('Returns standardized { error, code } payload on 401, 403, 404, and 400 responses', async () => {
+      const unauthRes = await fetch(`${baseUrl}/api/matches`);
+      expect(unauthRes.status).toBe(401);
+      const unauthBody = (await unauthRes.json()) as { error: string; code: string };
+      expect(unauthBody.code).toBe('UNAUTHORIZED');
+      expect(typeof unauthBody.error).toBe('string');
+
+      const forbiddenRes = await fetch(`${baseUrl}/api/admin/items`, {
+        headers: { Authorization: 'Bearer token-owner' },
+      });
+      expect(forbiddenRes.status).toBe(403);
+      const forbiddenBody = (await forbiddenRes.json()) as { error: string; code: string };
+      expect(forbiddenBody.code).toBe('FORBIDDEN');
+
+      const missingItemRes = await fetch(`${baseUrl}/api/items/not-a-valid-item-id`);
+      expect(missingItemRes.status).toBe(404);
+      const missingItemBody = (await missingItemRes.json()) as { error: string; code: string };
+      expect(missingItemBody.code).toBe('NOT_FOUND');
+
+      const foundMissingPrivRes = await fetch(`${baseUrl}/api/items`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer token-finder',
+        },
+        body: JSON.stringify({
+          type: 'found',
+          item_name: 'Found Phone',
+          category: 'Electronics',
+          description: 'Black smartphone found near cafeteria entrance',
+          color: 'Black',
+          location: 'Cafeteria',
+          event_date: '2026-12-10',
+          private_details: 'abc',
+        }),
+      });
+      expect(foundMissingPrivRes.status).toBe(400);
+      const privBody = (await foundMissingPrivRes.json()) as { error: string; code: string };
+      expect(privBody.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('Returns 404 NOT_FOUND for missing notification or missing admin delete target', async () => {
+      const notifRes = await fetch(`${baseUrl}/api/notifications/nonexistent-notif/read`, {
+        method: 'PATCH',
+        headers: { Authorization: 'Bearer token-owner' },
+      });
+      expect(notifRes.status).toBe(404);
+
+      const adminDeleteMissingRes = await fetch(`${baseUrl}/api/admin/items/nonexistent-item`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer token-admin' },
+      });
+      expect(adminDeleteMissingRes.status).toBe(404);
     });
   });
 });

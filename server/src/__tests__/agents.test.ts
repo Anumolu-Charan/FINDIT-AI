@@ -11,6 +11,7 @@ vi.mock('../lib/gemini.js', async (importOriginal) => {
   return {
     ...actual,
     fetchImageAsPart: vi.fn().mockResolvedValue(null),
+    generateContentWithTimeout: (...args: unknown[]) => mockGenerateContent(...args),
     getGeminiClient: () => ({
       models: {
         generateContent: mockGenerateContent,
@@ -157,5 +158,32 @@ describe('FindIt AI Multi-Agent Pipeline', () => {
 
     expect(evalResult.passed).toBe(true);
     expect(evalResult.ai_score).toBe(92);
+  });
+
+  it('Agents gracefully fall back on Gemini timeout/error and empty candidate pools', async () => {
+    const uniqueItem: ItemRecord = {
+      ...baseLostItem,
+      id: '44444444-4444-4444-8444-444444444444',
+      item_name: 'Unique Timeout Test Backpack',
+    };
+
+    mockGenerateContent.mockRejectedValueOnce(new Error('Gemini API request timed out after 15000ms.'));
+    const detective = new ItemDetectiveAgent();
+    const fallbackAnalysis = await detective.analyze(uniqueItem);
+    expect(fallbackAnalysis.item_name).toBe('Unique Timeout Test Backpack');
+    expect(fallbackAnalysis.category).toBe('Electronics');
+
+    const matchmaker = new MatchmakerAgent();
+    expect(await matchmaker.findMatches(uniqueItem, [])).toEqual([]);
+
+    mockGenerateContent.mockRejectedValueOnce(new Error('Gemini API request timed out after 15000ms.'));
+    const timeoutMatches = await matchmaker.findMatches(uniqueItem, [baseFoundItem]);
+    expect(timeoutMatches).toEqual([]);
+
+    mockGenerateContent.mockRejectedValueOnce(new Error('Upstream timeout'));
+    const verifier = new OwnershipVerificationAgent();
+    const fallbackQuestions = await verifier.generateChallenge(uniqueItem, baseFoundItem, 'secret');
+    expect(fallbackQuestions).toHaveLength(3);
+    expect(fallbackQuestions[0].id).toBe('q1');
   });
 });

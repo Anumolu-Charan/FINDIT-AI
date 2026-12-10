@@ -2,6 +2,13 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Crosshair, LocateFixed, MapPin, Trash2 } from 'lucide-react';
 import { KeyboardEvent, useCallback, useEffect, useId, useRef, useState } from 'react';
+import {
+  createMapPinIcon,
+  DEFAULT_MAP_CENTER,
+  DEFAULT_MAP_ZOOM,
+  reverseGeocode,
+} from '../lib/geocoding';
+import { CoordinateFields } from './map/CoordinateFields';
 
 interface LocationPinPickerProps {
   latitude: number | null;
@@ -11,67 +18,6 @@ interface LocationPinPickerProps {
     longitude: number | null;
     suggestedAddress?: string;
   }) => void;
-}
-
-const DEFAULT_CENTER: [number, number] = [37.7749, -122.4194];
-const DEFAULT_ZOOM = 13;
-
-function createPinIcon(): L.DivIcon {
-  return L.divIcon({
-    className: 'findit-map-pin',
-    html: `<div style="width:28px;height:28px;border-radius:9999px;background:linear-gradient(135deg,#7c3aed,#06b6d4);border:3px solid #ffffff;box-shadow:0 4px 14px rgba(124,58,237,0.65);display:flex;align-items:center;justify-content:center;">
-      <div style="width:8px;height:8px;border-radius:9999px;background:#ffffff;"></div>
-    </div>`,
-    iconSize: [28, 28],
-    iconAnchor: [14, 14],
-  });
-}
-
-async function reverseGeocode(lat: number, lng: number): Promise<string> {
-  const fallback = `Pinned Location (${lat.toFixed(5)}, ${lng.toFixed(5)})`;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}`,
-      {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      }
-    );
-    clearTimeout(timer);
-    if (!res.ok) return fallback;
-    const data = (await res.json()) as {
-      name?: string;
-      display_name?: string;
-      address?: {
-        amenity?: string;
-        building?: string;
-        road?: string;
-        neighbourhood?: string;
-        suburb?: string;
-        city?: string;
-        town?: string;
-      };
-    };
-    const a = data.address;
-    if (a) {
-      const parts = [
-        data.name || a.amenity || a.building,
-        a.road,
-        a.neighbourhood || a.suburb || a.city || a.town,
-      ].filter(Boolean);
-      if (parts.length > 0) {
-        return parts.slice(0, 3).join(', ');
-      }
-    }
-    if (data.display_name) {
-      return data.display_name.split(',').slice(0, 3).join(',').trim();
-    }
-    return fallback;
-  } catch {
-    return fallback;
-  }
 }
 
 export function LocationPinPicker({
@@ -115,17 +61,16 @@ export function LocationPinPicker({
     []
   );
 
-  // Initialize Leaflet map once
   useEffect(() => {
     const el = mapContainerRef.current;
     if (!el || mapRef.current) return;
 
     const initialCenter: [number, number] =
-      latitude !== null && longitude !== null ? [latitude, longitude] : DEFAULT_CENTER;
+      latitude !== null && longitude !== null ? [latitude, longitude] : DEFAULT_MAP_CENTER;
 
     const map = L.map(el, {
       center: initialCenter,
-      zoom: latitude !== null && longitude !== null ? 16 : DEFAULT_ZOOM,
+      zoom: latitude !== null && longitude !== null ? 16 : DEFAULT_MAP_ZOOM,
       zoomControl: true,
       keyboard: false,
     });
@@ -148,7 +93,6 @@ export function LocationPinPicker({
     };
   }, [selectCoordinates]);
 
-  // Sync marker position with props
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -157,7 +101,7 @@ export function LocationPinPicker({
       const pos: [number, number] = [latitude, longitude];
       if (!markerRef.current) {
         markerRef.current = L.marker(pos, {
-          icon: createPinIcon(),
+          icon: createMapPinIcon(),
           draggable: true,
         }).addTo(map);
 
@@ -177,7 +121,7 @@ export function LocationPinPicker({
     }
   }, [latitude, longitude, selectCoordinates]);
 
-  const handleUseCurrentLocation = () => {
+  const handleUseCurrentLocation = useCallback(() => {
     setGeoError(null);
     if (!('geolocation' in navigator)) {
       setGeoError('Geolocation is not supported by this browser. Click the map to drop a pin manually.');
@@ -193,59 +137,62 @@ export function LocationPinPicker({
       },
       (err) => {
         setLocating(false);
-        if (err.code === err.PERMISSION_DENIED) {
-          setGeoError('Location permission denied. Click on the map or use keyboard controls to drop a pin.');
-        } else {
-          setGeoError('Unable to retrieve GPS coordinates. Please drop a pin manually on the map.');
-        }
+        setGeoError(
+          err.code === err.PERMISSION_DENIED
+            ? 'Location permission denied. Click on the map or use keyboard controls to drop a pin.'
+            : 'Unable to retrieve GPS coordinates. Please drop a pin manually on the map.'
+        );
       },
-      { enableHighAccuracy: true, timeout: 10000 }
+      { enableHighAccuracy: true, timeout: 10_000 }
     );
-  };
+  }, [selectCoordinates]);
 
-  const handleDropAtCenter = () => {
-    const map = mapRef.current;
-    if (!map) return;
-    const center = map.getCenter();
-    void selectCoordinates(center.lat, center.lng, true);
-  };
+  const handleDropAtCenter = useCallback(() => {
+    const center = mapRef.current?.getCenter();
+    if (center) {
+      void selectCoordinates(center.lat, center.lng, true);
+    }
+  }, [selectCoordinates]);
 
-  const handleClearPin = () => {
+  const handleClearPin = useCallback(() => {
     setGeoError(null);
     onLocationSelect({ latitude: null, longitude: null });
     setStatusAnnouncement('Location pin cleared.');
-  };
+  }, [onLocationSelect]);
 
-  const handleMapKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const map = mapRef.current;
-    if (!map) return;
+  const handleMapKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLDivElement>) => {
+      const map = mapRef.current;
+      if (!map) return;
 
-    const step = e.shiftKey ? 0.005 : 0.001;
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      handleDropAtCenter();
-      return;
-    }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        handleDropAtCenter();
+        return;
+      }
 
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-      e.preventDefault();
-      const baseLat = latitude ?? map.getCenter().lat;
-      const baseLng = longitude ?? map.getCenter().lng;
-      const nextLat =
-        e.key === 'ArrowUp'
-          ? Math.min(90, baseLat + step)
-          : e.key === 'ArrowDown'
-          ? Math.max(-90, baseLat - step)
-          : baseLat;
-      const nextLng =
-        e.key === 'ArrowRight'
-          ? Math.min(180, baseLng + step)
-          : e.key === 'ArrowLeft'
-          ? Math.max(-180, baseLng - step)
-          : baseLng;
-      void selectCoordinates(nextLat, nextLng, false);
-    }
-  };
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        e.preventDefault();
+        const step = e.shiftKey ? 0.005 : 0.001;
+        const baseLat = latitude ?? map.getCenter().lat;
+        const baseLng = longitude ?? map.getCenter().lng;
+        const nextLat =
+          e.key === 'ArrowUp'
+            ? Math.min(90, baseLat + step)
+            : e.key === 'ArrowDown'
+            ? Math.max(-90, baseLat - step)
+            : baseLat;
+        const nextLng =
+          e.key === 'ArrowRight'
+            ? Math.min(180, baseLng + step)
+            : e.key === 'ArrowLeft'
+            ? Math.max(-180, baseLng - step)
+            : baseLng;
+        void selectCoordinates(nextLat, nextLng, false);
+      }
+    },
+    [handleDropAtCenter, latitude, longitude, selectCoordinates]
+  );
 
   return (
     <div className="rounded-2xl border border-white/10 bg-[#050816]/70 p-4 space-y-3">
@@ -296,10 +243,7 @@ export function LocationPinPicker({
       </div>
 
       {geoError && (
-        <div
-          role="alert"
-          className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
-        >
+        <div role="alert" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
           {geoError}
         </div>
       )}
@@ -314,66 +258,7 @@ export function LocationPinPicker({
         className="h-60 w-full overflow-hidden rounded-xl border border-white/15 focus:outline-none focus:ring-2 focus:ring-violet-500"
       />
 
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div>
-          <label htmlFor="pin-latitude" className="mb-1 block text-[11px] font-medium text-slate-400">
-            Latitude
-          </label>
-          <input
-            id="pin-latitude"
-            type="number"
-            step="0.000001"
-            min={-90}
-            max={90}
-            value={latitude ?? ''}
-            onChange={(e) => {
-              const raw = e.target.value;
-              if (raw === '') {
-                onLocationSelect({ latitude: null, longitude: null });
-                return;
-              }
-              const parsed = Number(raw);
-              if (!Number.isNaN(parsed) && parsed >= -90 && parsed <= 90) {
-                onLocationSelect({
-                  latitude: parsed,
-                  longitude: longitude ?? DEFAULT_CENTER[1],
-                });
-              }
-            }}
-            placeholder="e.g. 37.774900"
-            className="w-full rounded-lg border border-white/10 bg-[#0B1023] px-3 py-1.5 font-mono text-xs text-slate-200 placeholder-slate-500 focus:border-violet-500 focus:outline-none"
-          />
-        </div>
-        <div>
-          <label htmlFor="pin-longitude" className="mb-1 block text-[11px] font-medium text-slate-400">
-            Longitude
-          </label>
-          <input
-            id="pin-longitude"
-            type="number"
-            step="0.000001"
-            min={-180}
-            max={180}
-            value={longitude ?? ''}
-            onChange={(e) => {
-              const raw = e.target.value;
-              if (raw === '') {
-                onLocationSelect({ latitude: null, longitude: null });
-                return;
-              }
-              const parsed = Number(raw);
-              if (!Number.isNaN(parsed) && parsed >= -180 && parsed <= 180) {
-                onLocationSelect({
-                  latitude: latitude ?? DEFAULT_CENTER[0],
-                  longitude: parsed,
-                });
-              }
-            }}
-            placeholder="e.g. -122.419400"
-            className="w-full rounded-lg border border-white/10 bg-[#0B1023] px-3 py-1.5 font-mono text-xs text-slate-200 placeholder-slate-500 focus:border-violet-500 focus:outline-none"
-          />
-        </div>
-      </div>
+      <CoordinateFields latitude={latitude} longitude={longitude} onChange={onLocationSelect} />
 
       <p className="sr-only" aria-live="polite">
         {statusAnnouncement}

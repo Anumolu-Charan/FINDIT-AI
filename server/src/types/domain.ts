@@ -85,3 +85,24 @@ export interface MatchMessageRecord {
   message: string;
   created_at: string;
 }
+
+export interface VerificationSessionRecord {
+  id: string;
+  match_id: string;
+  claimant_id: string;
+  finder_id: string;
+  questions: VerificationQuestion[];
+  answers?: VerificationAnswerInput[] | null;
+  ai_score?: number | null;
+  ai_feedback?: string | null;
+  passed?: boolean | null;
+  status: 'awaiting_answers' | 'passed' | 'failed';
+  attempts: number;
+  created_at: string;
+  updated_at?: string;
+}
+
+export const ITEM_PUBLIC_COLUMNS =
+  'id, tracking_code, user_id, type, item_name, category, description, color, brand, location, latitude, longitude, event_date, approximate_time, image_url, status, ai_analysis, ai_analyzed_at, created_at';
+
+export const ITEM_FULL_COLUMNS = `${ITEM_PUBLIC_COLUMNS}, image_path, updated_at`;
