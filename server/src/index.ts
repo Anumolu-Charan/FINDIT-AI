@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
@@ -12,8 +15,25 @@ import recoveryRouter from './routes/recovery.js';
 
 export function createApp() {
   const app = express();
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const clientDistDir = path.resolve(currentDir, '../../client/dist');
+  const clientIndexPath = path.join(clientDistDir, 'index.html');
 
-  app.use(helmet());
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+          imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+          connectSrc: ["'self'", 'https:', 'wss:'],
+          frameAncestors: ["'self'"],
+        },
+      },
+    })
+  );
   app.use(
     cors({
       origin: env.clientUrl.split(',').map((u) => u.trim()),
@@ -30,9 +50,20 @@ export function createApp() {
   app.use('/api/notifications', notificationsRouter);
   app.use('/api/admin', adminRouter);
 
-  app.use((_req, res) => {
+  app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
   });
+
+  if (fs.existsSync(clientIndexPath)) {
+    app.use(express.static(clientDistDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(clientIndexPath);
+    });
+  } else {
+    app.use((_req, res) => {
+      res.status(404).json({ error: 'API route not found' });
+    });
+  }
 
   return app;
 }

@@ -8,7 +8,7 @@ dotenv.config({ path: path.resolve(currentDir, '../../.env') });
 dotenv.config();
 
 export const env = {
-  port: Number(process.env.PORT || 4000),
+  port: Number(process.env.PORT || (process.env.NODE_ENV === 'production' ? 8080 : 4000)),
   clientUrl: process.env.CLIENT_URL || 'http://localhost:5173',
   supabaseUrl: process.env.SUPABASE_URL || '',
   supabaseAnonKey: process.env.SUPABASE_ANON_KEY || '',

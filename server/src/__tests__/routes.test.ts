@@ -1,4 +1,7 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 interface MockState {
@@ -580,6 +583,29 @@ describe('FindIt AI HTTP API Routes', () => {
       expect(body.id).toBe('item-1');
       expect(mockState.deletedStoragePaths).toContain('user-finder/wallet.jpg');
       expect(mockState.items.find((i) => i.id === 'item-1')).toBeUndefined();
+    });
+  });
+
+  describe('Static Client Serving & API 404 Handling', () => {
+    it('Returns 404 JSON for unknown /api routes even when client/dist exists', async () => {
+      const res = await fetch(`${baseUrl}/api/nonexistent-endpoint`);
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toBe('API route not found');
+    });
+
+    it('Serves client/dist/index.html for non-API routes when built', async () => {
+      const currentDir = path.dirname(fileURLToPath(import.meta.url));
+      const clientIndexPath = path.resolve(currentDir, '../../../client/dist/index.html');
+      if (!fs.existsSync(clientIndexPath)) {
+        return;
+      }
+
+      const res = await fetch(`${baseUrl}/dashboard`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('text/html');
+      const html = await res.text();
+      expect(html).toContain('FindIt AI');
     });
   });
 });
